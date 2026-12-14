@@ -571,10 +571,36 @@ import edge_tts as auto_edge_tts
 import imageio_ffmpeg as auto_ffmpeg
 
 def auto_research(topic):
-    url = "https://en.wikipedia.org/api/rest_v1/page/summary/" + auto_quote(topic)
-    r = auto_requests.get(url, timeout=20)
-    r.raise_for_status()
-    return r.json().get("extract", "")
+    url = "https://en.wikipedia.org/w/api.php"
+
+    params = {
+        "action": "query",
+        "format": "json",
+        "prop": "extracts",
+        "exintro": 1,
+        "explaintext": 1,
+        "redirects": 1,
+        "titles": topic
+    }
+
+    headers = {
+        "User-Agent": "AICreatorStudio/1.0 (educational project)"
+    }
+
+    response = auto_requests.get(
+        url,
+        params=params,
+        headers=headers,
+        timeout=30
+    )
+    response.raise_for_status()
+
+    pages = response.json()["query"]["pages"]
+
+    for page in pages.values():
+        return page.get("extract", "")
+
+    return ""
 
 def auto_script(topic, research):
     sentences = auto_re.split(r"(?<=[.!?])\s+", research)
