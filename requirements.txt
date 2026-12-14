@@ -2,3 +2,5 @@ streamlit
 Pillow
 imageio-ffmpeg
 numpy
+requests
+edge-tts
