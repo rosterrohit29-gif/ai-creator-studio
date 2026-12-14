@@ -554,4 +554,251 @@ st.caption(
     "AI Creator Studio | Real footage video editor | "
     "Development version"
     )
+
+# ===== AUTOMATIC TOPIC-TO-VIDEO MODULE =====
+
+import requests as auto_requests
+import asyncio as auto_asyncio
+import tempfile as auto_tempfile
+import subprocess as auto_subprocess
+import textwrap as auto_textwrap
+import re as auto_re
+import html as auto_html
+from pathlib import Path as AutoPath
+from urllib.parse import quote as auto_quote
+from PIL import Image as AutoImage, ImageDraw as AutoDraw, ImageFont as AutoFont
+import edge_tts as auto_edge_tts
+import imageio_ffmpeg as auto_ffmpeg
+
+def auto_research(topic):
+    url = "https://en.wikipedia.org/api/rest_v1/page/summary/" + auto_quote(topic)
+    r = auto_requests.get(url, timeout=20)
+    r.raise_for_status()
+    return r.json().get("extract", "")
+
+def auto_script(topic, research):
+    sentences = auto_re.split(r"(?<=[.!?])\s+", research)
+    sentences = [s.strip() for s in sentences if len(s.strip()) > 25]
+    if not sentences:
+        raise ValueError("No useful research found.")
+    return (
+        f"Discover interesting facts about {topic}. "
+        + " ".join(sentences[:5])
+        + " Follow for more interesting facts!"
+    )
+
+def auto_find_footage(topic):
+    url = "https://commons.wikimedia.org/w/api.php"
+    params = {
+        "action": "query",
+        "generator": "search",
+        "gsrsearch": f"filetype:video {topic}",
+        "gsrnamespace": 6,
+        "gsrlimit": 15,
+        "prop": "imageinfo",
+        "iiprop": "url|mime|extmetadata",
+        "format": "json"
+    }
+    r = auto_requests.get(
+        url, params=params,
+        headers={"User-Agent": "AI-Creator-Studio/1.0"},
+        timeout=30
+    )
+    r.raise_for_status()
+
+    pages = r.json().get("query", {}).get("pages", {})
+    for page in pages.values():
+        info = page.get("imageinfo", [{}])[0]
+        if not info.get("mime", "").startswith("video/"):
+            continue
+
+        meta = info.get("extmetadata", {})
+        license_name = meta.get("LicenseShortName", {}).get("value", "")
+        if not license_name:
+            continue
+
+        title = page.get("title", "Video")
+        return {
+            "url": info["url"],
+            "title": title,
+            "license": auto_html.unescape(
+                auto_re.sub("<.*?>", "", license_name)
+            ),
+            "creator": auto_html.unescape(
+                auto_re.sub(
+                    "<.*?>", "",
+                    meta.get("Artist", {}).get("value", "Unknown")
+                )
+            ),
+            "page": "https://commons.wikimedia.org/wiki/" +
+                    auto_quote(title.replace(" ", "_"))
+        }
+    return None
+
+async def auto_voice(script, output):
+    voice = auto_edge_tts.Communicate(
+        script, voice="en-US-AriaNeural"
+    )
+    await voice.save(output)
+
+def auto_caption(topic, script, output):
+    img = AutoImage.new("RGBA", (720, 1280), (0, 0, 0, 0))
+    draw = AutoDraw.Draw(img)
+
+    try:
+        title_font = AutoFont.truetype(
+            "DejaVuSans-Bold.ttf", 40
+        )
+        body_font = AutoFont.truetype(
+            "DejaVuSans-Bold.ttf", 26
+        )
+    except OSError:
+        title_font = AutoFont.load_default()
+        body_font = AutoFont.load_default()
+
+    draw.rounded_rectangle(
+        (30, 760, 690, 1220),
+        radius=25,
+        fill=(0, 0, 0, 190)
+    )
+
+    y = 800
+    for line in auto_textwrap.wrap(topic.upper(), 24):
+        draw.text((55, y), line, font=title_font, fill="yellow")
+        y += 55
+
+    y += 15
+    for line in auto_textwrap.wrap(script[:350], 38):
+        if y > 1170:
+            break
+        draw.text((55, y), line, font=body_font, fill="white")
+        y += 38
+
+    img.save(output)
+
+def auto_download(url, destination):
+    total = 0
+    with auto_requests.get(
+        url, stream=True, timeout=60
+    ) as r:
+        r.raise_for_status()
+        with open(destination, "wb") as f:
+            for chunk in r.iter_content(256 * 1024):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > 30 * 1024 * 1024:
+                    raise ValueError("Footage exceeds the 30 MB limit.")
+                f.write(chunk)
+
+def auto_render(clip, audio, caption, output):
+    ffmpeg = auto_ffmpeg.get_ffmpeg_exe()
+    command = [
+        ffmpeg, "-y",
+        "-stream_loop", "-1", "-i", clip,
+        "-loop", "1", "-i", caption,
+        "-i", audio,
+        "-filter_complex",
+        "[0:v]scale=720:1280:force_original_aspect_ratio=increase,"
+        "crop=720:1280,fps=24,setsar=1[bg];"
+        "[1:v]format=rgba[cap];"
+        "[bg][cap]overlay=0:0[v]",
+        "-map", "[v]", "-map", "2:a",
+        "-c:v", "libx264", "-preset", "ultrafast",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k",
+        "-shortest", "-movflags", "+faststart",
+        output
+    ]
+    result = auto_subprocess.run(
+        command, capture_output=True, text=True, timeout=240
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr[-1200:])
+
+st.divider()
+st.header("🚀 Automatic Topic-to-Video Creator")
+auto_topic = st.text_input(
+    "Enter a topic",
+    placeholder="Example: Amazing facts about space",
+    key="auto_video_topic"
+)
+
+if st.button("CREATE AUTOMATIC VIDEO", key="auto_create_video"):
+    if not auto_topic.strip():
+        st.warning("Enter a topic first.")
+    else:
+        try:
+            with st.spinner("Researching topic..."):
+                research = auto_research(auto_topic.strip())
+                if not research:
+                    raise ValueError("No research found.")
+                script = auto_script(auto_topic.strip(), research)
+
+            st.subheader("Generated narration")
+            st.write(script)
+
+            with st.spinner("Searching for related footage..."):
+                footage = auto_find_footage(auto_topic.strip())
+
+            if not footage:
+                raise ValueError(
+                    "No suitable licensed video footage was found."
+                )
+
+            with auto_tempfile.TemporaryDirectory() as folder:
+                folder = AutoPath(folder)
+
+                extension = AutoPath(
+                    auto_quote(footage["url"], safe=":/")
+                    .split("?")[0]
+                ).suffix or ".video"
+
+                clip = str(folder / ("footage" + extension))
+                audio = str(folder / "narration.mp3")
+                caption = str(folder / "caption.png")
+                output = str(folder / "final_video.mp4")
+
+                with st.spinner("Downloading footage..."):
+                    auto_download(footage["url"], clip)
+
+                with st.spinner("Generating narration..."):
+                    auto_asyncio.run(auto_voice(script, audio))
+
+                auto_caption(auto_topic.strip(), script, caption)
+
+                with st.spinner("Rendering MP4..."):
+                    auto_render(clip, audio, caption, output)
+
+                st.success("Video rendering completed!")
+                video_bytes = AutoPath(output).read_bytes()
+                st.video(video_bytes)
+
+                st.download_button(
+                    "⬇️ Download your MP4",
+                    video_bytes,
+                    file_name="ai_creator_video.mp4",
+                    mime="video/mp4"
+                )
+
+                credits = (
+                    f"Footage: {footage['title']}\n"
+                    f"Creator: {footage['creator']}\n"
+                    f"Licence: {footage['license']}\n"
+                    f"Source: {footage['page']}\n"
+                )
+                st.write("Footage attribution:")
+                st.text(credits)
+
+                st.download_button(
+                    "Download footage credits",
+                    credits,
+                    file_name="video_credits.txt"
+                )
+
+        except Exception as error:
+            st.error(f"Video creation failed: {error}")
+
+# ===== END AUTOMATIC MODULE =====
+
             
