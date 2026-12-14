@@ -1,867 +1,542 @@
 
-import streamlit as st
-from PIL import Image, ImageDraw, ImageFont
+import asyncio
+import math
+import re
 import subprocess
 import tempfile
-import os
-import textwrap
-from datetime import datetime
+from pathlib import Path
 
-APP_NAME = "AI CREATOR STUDIO"
-WIDTH = 720
-HEIGHT = 1280
-FPS = 24
+import edge_tts
+import imageio_ffmpeg
+import streamlit as st
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-st.set_page_config(
-    page_title=APP_NAME,
-    page_icon="🎬",
-    layout="wide"
+APP_TITLE = "AI CREATOR STUDIO"
+WIDTH, HEIGHT, FPS = 720, 1280, 24
+MAX_PHOTOS = 12
+MAX_IMAGE_MB = 10
+
+st.set_page_config(page_title=APP_TITLE, page_icon="🎬", layout="centered")
+st.title("🎬 AI CREATOR STUDIO")
+st.caption("Turn your photos and narration into a vertical video.")
+
+st.info(
+    "Upload your own topic-related photos, paste your narration, and create "
+    "a video with spoken voice, moving-photo effects, captions, and optional music."
 )
 
-st.markdown("""
-<style>
-.stApp {
-    background: #0b1020;
-    color: white;
-}
-section[data-testid="stSidebar"] {
-    background: #111a30;
-}
-.block-container {
-    max-width: 1100px;
-    padding-top: 2rem;
-}
-.hero {
-    background: linear-gradient(120deg,#172c55,#45236a);
-    padding: 28px;
-    border-radius: 18px;
-    border: 1px solid #40517b;
-    margin-bottom: 24px;
-}
-.hero h1 {
-    font-size: 34px;
-}
-.hero p {
-    color: #dce5ff;
-}
-</style>
-""", unsafe_allow_html=True)
+
+def ffmpeg_path():
+    return imageio_ffmpeg.get_ffmpeg_exe()
 
 
-# -------------------------------
-# FONT
-# -------------------------------
+def run_ffmpeg(args, timeout=300):
+    command = [ffmpeg_path(), "-y"] + args
+    result = subprocess.run(
+        command, capture_output=True, text=True, timeout=timeout
+    )
+    if result.returncode != 0:
+        details = (
+            result.stderr or result.stdout or "Unknown FFmpeg error"
+        )[-2500:]
+        raise RuntimeError(details)
+    return result
 
-def get_font(size):
-    candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf"
+
+def split_script(script, count):
+    paragraphs = [
+        p.strip() for p in re.split(r"\n\s*\n", script) if p.strip()
     ]
 
-    for path in candidates:
-        if os.path.exists(path):
-            return ImageFont.truetype(path, size)
+    if len(paragraphs) >= count:
+        chunks = [[] for _ in range(count)]
+        for i, paragraph in enumerate(paragraphs):
+            chunks[min(i, count - 1)].append(paragraph)
+        return [" ".join(group) for group in chunks]
+
+    sentences = re.split(r"(?<=[.!?])\s+", script.strip())
+    sentences = [s.strip() for s in sentences if s.strip()]
+
+    if not sentences:
+        sentences = [script.strip()]
+
+    chunks = [[] for _ in range(count)]
+    for i, sentence in enumerate(sentences):
+        chunks[min(i * count // len(sentences), count - 1)].append(
+            sentence
+        )
+
+    return [" ".join(group) if group else "" for group in chunks]
+
+
+def load_font(size, bold=True):
+    candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+        if bold else
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf"
+        if bold else
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+    ]
+
+    for candidate in candidates:
+        try:
+            return ImageFont.truetype(candidate, size)
+        except OSError:
+            pass
 
     return ImageFont.load_default()
 
 
-# -------------------------------
-# CAPTION IMAGE
-# -------------------------------
+def wrap_to_width(draw, text, font, max_width):
+    words = text.split()
+    lines = []
+    current = ""
 
-def create_caption_image(text, output_path):
-    image = Image.new(
-        "RGBA",
-        (WIDTH, HEIGHT),
-        (0, 0, 0, 0)
-    )
+    for word in words:
+        candidate = word if not current else current + " " + word
 
-    draw = ImageDraw.Draw(image)
-    font = get_font(38)
+        if draw.textbbox((0, 0), candidate, font=font)[2] <= max_width:
+            current = candidate
+        else:
+            if current:
+                lines.append(current)
+            current = word
 
-    lines = textwrap.wrap(text, width=27)
+    if current:
+        lines.append(current)
 
-    if not lines:
-        lines = [""]
+    return lines
 
-    line_height = 52
-    box_height = len(lines) * line_height + 48
 
-    top = HEIGHT - 260
-    bottom = top + box_height
+def make_caption(title, caption_text, output_path):
+    canvas = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+
+    title_font = load_font(32)
+    body_font = load_font(25)
 
     draw.rounded_rectangle(
-        (35, top, WIDTH - 35, bottom),
-        radius=22,
-        fill=(0, 0, 0, 175)
+        (34, 850, 686, 1225),
+        radius=26,
+        fill=(0, 0, 0, 190),
+        outline=(255, 255, 255, 75),
+        width=2,
     )
 
-    y = top + 24
+    y = 880
 
-    for line in lines:
+    for line in wrap_to_width(
+        draw, title.upper(), title_font, 570
+    )[:2]:
         draw.text(
-            (WIDTH // 2, y),
-            line,
-            font=font,
-            fill=(255, 255, 255, 255),
-            anchor="mt",
-            stroke_width=2,
-            stroke_fill=(0, 0, 0, 255)
+            (62, y), line, font=title_font,
+            fill=(255, 220, 70, 255)
         )
-        y += line_height
+        y += 46
 
-    image.save(output_path)
+    y += 12
+
+    lines = wrap_to_width(draw, caption_text, body_font, 570)
+
+    for line in lines[:5]:
+        draw.text(
+            (62, y), line, font=body_font,
+            fill=(255, 255, 255, 255)
+        )
+        y += 42
+
+    canvas.save(output_path)
 
 
-# -------------------------------
-# VIDEO ENGINE
-# -------------------------------
-
-def run_ffmpeg(command):
+def get_audio_duration(audio_path, fallback_seconds):
     result = subprocess.run(
-        command,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE
+        [ffmpeg_path(), "-i", str(audio_path), "-f", "null", "-"],
+        capture_output=True,
+        text=True,
+        timeout=45
     )
 
-    if result.returncode != 0:
-        message = result.stderr.decode(
-            "utf-8",
-            errors="replace"
+    text = result.stderr or ""
+
+    match = re.search(
+        r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)",
+        text
+    )
+
+    if match:
+        hours, minutes, seconds = match.groups()
+        duration = (
+            int(hours) * 3600
+            + int(minutes) * 60
+            + float(seconds)
         )
 
-        raise RuntimeError(message[-2500:])
+        if duration > 0:
+            return duration
+
+    return max(5.0, fallback_seconds)
 
 
-# -------------------------------
-# GENERATE VIDEO
-# -------------------------------
+async def create_voice(script, output_path, voice):
+    communicator = edge_tts.Communicate(
+        script,
+        voice=voice
+    )
+    await communicator.save(str(output_path))
 
-def render_video(
-    video_files,
-    script,
-    duration,
-    narration_file,
-    music_file
-):
-    try:
-        import imageio_ffmpeg
-    except ImportError:
-        raise RuntimeError(
-            "Missing imageio-ffmpeg dependency."
-        )
 
-    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+def prepare_photo(uploaded_file, destination):
+    image = Image.open(uploaded_file)
+    image = ImageOps.exif_transpose(image).convert("RGB")
+    image.save(destination, format="JPEG", quality=92)
 
-    with tempfile.TemporaryDirectory() as folder:
 
-        normalized_clips = []
-        caption_images = []
+def render_photo_scene(photo_path, caption_path, duration, output_path):
+    frames = max(1, math.ceil(duration * FPS))
 
-        # Save and normalize real video footage
-        segment_duration = duration / len(video_files)
+    video_filter = (
+        "[0:v]"
+        "scale=900:1600:force_original_aspect_ratio=increase,"
+        "crop=900:1600,"
+        "zoompan=z='min(zoom+0.0012,1.12)':"
+        "x='iw/2-(iw/zoom/2)':"
+        "y='ih/2-(ih/zoom/2)':"
+        f"d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS},"
+        "setsar=1,format=yuv420p[bg];"
+        "[1:v]format=rgba[cap];"
+        "[bg][cap]overlay=0:0:shortest=1,format=yuv420p[v]"
+    )
 
-        for index, uploaded_file in enumerate(video_files):
+    run_ffmpeg([
+        "-loop", "1", "-framerate", "1", "-i", str(photo_path),
+        "-loop", "1", "-framerate", str(FPS), "-i", str(caption_path),
+        "-filter_complex", video_filter,
+        "-map", "[v]", "-an",
+        "-t", f"{duration:.3f}",
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-pix_fmt", "yuv420p",
+        "-r", str(FPS),
+        str(output_path)
+    ], timeout=180)
 
-            input_path = os.path.join(
-                folder,
-                f"input_{index}.mp4"
-            )
 
-            output_path = os.path.join(
-                folder,
-                f"clip_{index}.mp4"
-            )
-
-            with open(input_path, "wb") as file:
-                file.write(uploaded_file.getvalue())
-
-            command = [
-                ffmpeg,
-                "-y",
-                "-loglevel", "error",
-                "-stream_loop", "-1",
-                "-i", input_path,
-                "-t", str(segment_duration),
-                "-vf",
-                (
-                    f"scale={WIDTH}:{HEIGHT}:"
-                    "force_original_aspect_ratio=increase,"
-                    f"crop={WIDTH}:{HEIGHT},"
-                    f"fps={FPS},setsar=1"
-                ),
-                "-an",
-                "-c:v", "libx264",
-                "-preset", "ultrafast",
-                "-pix_fmt", "yuv420p",
-                output_path
-            ]
-
-            run_ffmpeg(command)
-            normalized_clips.append(output_path)
-
-        # Join all footage clips
-        concat_file = os.path.join(
-            folder,
-            "clips.txt"
-        )
-
-        with open(concat_file, "w") as file:
-            for clip in normalized_clips:
-                safe_path = clip.replace("'", "'\\''")
-                file.write(f"file '{safe_path}'\n")
-
-        joined_video = os.path.join(
-            folder,
-            "joined.mp4"
-        )
-
+def join_scenes(scene_paths, durations, output_path):
+    if len(scene_paths) == 1:
         run_ffmpeg([
-            ffmpeg,
-            "-y",
-            "-loglevel", "error",
-            "-f", "concat",
-            "-safe", "0",
-            "-i", concat_file,
+            "-i", str(scene_paths[0]),
             "-c", "copy",
-            joined_video
+            str(output_path)
         ])
+        return
 
-        # Prepare captions
-        caption_texts = [
-            line.strip()
-            for line in script.replace("\n", ".").split(".")
-            if line.strip()
-        ]
+    inputs = []
 
-        if not caption_texts:
-            caption_texts = ["Welcome to AI Creator Studio"]
+    for scene in scene_paths:
+        inputs += ["-i", str(scene)]
 
-        caption_duration = duration / len(caption_texts)
+    filter_parts = []
 
-        # Add caption images as timed overlays
-        command = [
-            ffmpeg,
-            "-y",
-            "-loglevel", "error",
-            "-i", joined_video
-        ]
-
-        for index, caption in enumerate(caption_texts):
-            image_path = os.path.join(
-                folder,
-                f"caption_{index}.png"
-            )
-
-            create_caption_image(
-                caption,
-                image_path
-            )
-
-            caption_images.append(image_path)
-
-            command.extend([
-                "-loop", "1",
-                "-t", str(duration),
-                "-i", image_path
-            ])
-
-        # Audio inputs
-        narration_path = None
-        music_path = None
-
-        if narration_file is not None:
-            narration_path = os.path.join(
-                folder,
-                "narration_audio"
-            )
-
-            with open(narration_path, "wb") as file:
-                file.write(narration_file.getvalue())
-
-            command.extend(["-i", narration_path])
-
-        if music_file is not None:
-            music_path = os.path.join(
-                folder,
-                "background_music"
-            )
-
-            with open(music_path, "wb") as file:
-                file.write(music_file.getvalue())
-
-            command.extend(["-stream_loop", "-1", "-i", music_path])
-
-        # Build caption overlay filters
-        filters = []
-        previous = "[0:v]"
-
-        for index in range(len(caption_texts)):
-            start = index * caption_duration
-            end = (index + 1) * caption_duration
-
-            output_label = f"[v{index + 1}]"
-
-            filters.append(
-                f"{previous}[{index + 1}:v]"
-                f"overlay=0:0:"
-                f"enable='between(t,{start},{end})'"
-                f"{output_label}"
-            )
-
-            previous = output_label
-
-        audio_start = 1 + len(caption_texts)
-        audio_inputs = []
-
-        if narration_path:
-            audio_inputs.append(audio_start)
-            audio_start += 1
-
-        if music_path:
-            audio_inputs.append(audio_start)
-
-        if len(audio_inputs) == 2:
-            filters.append(
-                f"[{audio_inputs[0]}:a]"
-                f"volume=1.0[narration];"
-                f"[{audio_inputs[1]}:a]"
-                f"volume=0.18[music];"
-                "[narration][music]"
-                "amix=inputs=2:duration=longest:dropout_transition=2"
-                "[audio]"
-            )
-
-        elif len(audio_inputs) == 1:
-            filters.append(
-                f"[{audio_inputs[0]}:a]"
-                "apad[audio]"
-            )
-
-        final_video = os.path.join(
-            folder,
-            "final_video.mp4"
+    for i in range(len(scene_paths)):
+        filter_parts.append(
+            f"[{i}:v]settb=AVTB,fps={FPS},"
+            f"format=yuv420p[v{i}]"
         )
 
-        command.extend([
-            "-filter_complex",
-            ";".join(filters),
-            "-map", previous
-        ])
+    current = "v0"
+    elapsed = durations[0]
+    fade = 0.35
 
-        if audio_inputs:
-            command.extend([
-                "-map", "[audio]"
-            ])
-        else:
-            command.append("-an")
+    for i in range(1, len(scene_paths)):
+        next_label = f"mix{i}"
+        offset = max(0.0, elapsed - fade * i)
 
-        command.extend([
-            "-t", str(duration),
+        filter_parts.append(
+            f"[{current}][v{i}]"
+            f"xfade=transition=fade:"
+            f"duration={fade}:offset={offset:.3f}"
+            f"[{next_label}]"
+        )
+
+        current = next_label
+        elapsed += durations[i]
+
+    run_ffmpeg(
+        inputs + [
+            "-filter_complex", ";".join(filter_parts),
+            "-map", f"[{current}]",
+            "-an",
             "-c:v", "libx264",
             "-preset", "ultrafast",
             "-pix_fmt", "yuv420p",
+            "-r", str(FPS),
+            str(output_path)
+        ],
+        timeout=240
+    )
+
+
+def add_audio(video_path, narration_path, music_path, output_path):
+    if music_path is None:
+        run_ffmpeg([
+            "-i", str(video_path),
+            "-i", str(narration_path),
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-c:v", "copy",
             "-c:a", "aac",
-            "-b:a", "128k",
+            "-b:a", "192k",
+            "-shortest",
             "-movflags", "+faststart",
-            final_video
-        ])
+            str(output_path)
+        ], timeout=180)
 
-        progress = st.progress(0.8)
-
-        run_ffmpeg(command)
-
-        progress.progress(1.0)
-
-        with open(final_video, "rb") as file:
-            return file.read()
-
-
-# -------------------------------
-# SIDEBAR
-# -------------------------------
-
-with st.sidebar:
-    st.markdown("## 🎬 AI CREATOR STUDIO")
-    st.caption("Your video production workspace")
-
-    st.divider()
-
-    st.markdown("### Production")
-    st.write("Real footage editing: Available")
-    st.write("Caption engine: Available")
-    st.write("MP4 export: Available")
-    st.write("Narration upload: Available")
-    st.write("AI voice generation: Coming next")
-    st.write("Automatic footage search: Coming next")
+    else:
+        run_ffmpeg([
+            "-i", str(video_path),
+            "-i", str(narration_path),
+            "-stream_loop", "-1",
+            "-i", str(music_path),
+            "-filter_complex",
+            "[1:a]volume=1.0[narr];"
+            "[2:a]volume=0.14[music];"
+            "[narr][music]amix=inputs=2:duration=first:"
+            "dropout_transition=2[a]",
+            "-map", "0:v:0",
+            "-map", "[a]",
+            "-c:v", "copy",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-shortest",
+            "-movflags", "+faststart",
+            str(output_path)
+        ], timeout=180)
 
 
-# -------------------------------
-# MAIN PAGE
-# -------------------------------
+with st.form("video_form"):
 
-st.markdown("""
-<div class="hero">
-    <h1>🎬 AI CREATOR STUDIO</h1>
-    <p>
-    Transform your video clips into social media videos.
-    Add captions, narration and background music.
-    </p>
-</div>
-""", unsafe_allow_html=True)
-
-
-st.title("Create Your Video")
-
-
-# Topic and script
-topic = st.text_input(
-    "Video title",
-    placeholder="Example: 5 Amazing Facts About Space"
-)
-
-script = st.text_area(
-    "Video script for captions",
-    placeholder=(
-        "Paste your narration script here. "
-        "Separate sentences with full stops."
-    ),
-    height=180
-)
-
-
-# Real footage upload
-st.markdown("### 🎥 Real Video Footage")
-
-video_files = st.file_uploader(
-    "Upload your video clips",
-    type=["mp4", "mov", "m4v"],
-    accept_multiple_files=True
-)
-
-st.caption(
-    "Upload multiple video clips. "
-    "They will be combined into one vertical video."
-)
-
-
-# Video settings
-col1, col2 = st.columns(2)
-
-with col1:
-    duration = st.selectbox(
-        "Final video duration",
-        [15, 30, 45],
-        format_func=lambda value: f"{value} seconds"
+    title = st.text_input(
+        "Video title",
+        placeholder="Amazing Facts About Nepal"
     )
 
-with col2:
-    st.selectbox(
-        "Video format",
-        ["9:16 Vertical"],
-        disabled=True
+    photos = st.file_uploader(
+        "Upload your topic-related photos (up to 12)",
+        type=["jpg", "jpeg", "png", "webp"],
+        accept_multiple_files=True
+    )
+
+    narration = st.text_area(
+        "Paste your narration",
+        height=220,
+        placeholder="Paste the narration script here..."
+    )
+
+    voice = st.selectbox(
+        "Narration voice",
+        options=[
+            "en-US-AriaNeural",
+            "en-US-GuyNeural",
+            "en-GB-SoniaNeural",
+            "hi-IN-SwaraNeural",
+            "hi-IN-MadhurNeural",
+        ],
+        format_func=lambda v: {
+            "en-US-AriaNeural": "English — US female",
+            "en-US-GuyNeural": "English — US male",
+            "en-GB-SoniaNeural": "English — UK female",
+            "hi-IN-SwaraNeural": "Hindi — female",
+            "hi-IN-MadhurNeural": "Hindi — male",
+        }[v]
+    )
+
+    music = st.file_uploader(
+        "Optional background music",
+        type=["mp3", "wav", "m4a", "aac", "ogg"]
+    )
+
+    submitted = st.form_submit_button(
+        "🎬 CREATE MY VIDEO",
+        type="primary"
     )
 
 
-# Audio
-st.markdown("### 🔊 Audio")
+if submitted:
 
-narration_file = st.file_uploader(
-    "Upload narration audio (optional)",
-    type=["mp3", "wav", "m4a", "aac", "ogg"]
-)
-
-music_file = st.file_uploader(
-    "Upload background music (optional)",
-    type=["mp3", "wav", "m4a", "aac", "ogg"]
-)
-
-st.caption(
-    "Use audio you own or are permitted to use. "
-    "Narration can be added separately from background music."
-)
-
-
-# Generate button
-if st.button(
-    "🚀 GENERATE MY VIDEO",
-    type="primary",
-    use_container_width=True
-):
-
-    if not topic.strip():
+    if not title.strip():
         st.error("Please enter a video title.")
 
-    elif not script.strip():
-        st.error("Please enter your video script.")
+    elif not photos:
+        st.error("Please upload at least one photo.")
 
-    elif not video_files:
-        st.error("Please upload at least one real video clip.")
+    elif not narration.strip():
+        st.error("Please paste your narration.")
+
+    elif len(photos) > MAX_PHOTOS:
+        st.error(f"Please upload no more than {MAX_PHOTOS} photos.")
+
+    elif any(
+        len(photo.getvalue()) > MAX_IMAGE_MB * 1024 * 1024
+        for photo in photos
+    ):
+        st.error(
+            f"Each photo must be {MAX_IMAGE_MB} MB or smaller."
+        )
 
     else:
+        progress = st.progress(0)
+        status = st.empty()
+
         try:
-            with st.spinner(
-                "Combining footage, captions and audio..."
-            ):
-                video_bytes = render_video(
-                    video_files,
-                    script,
-                    duration,
-                    narration_file,
-                    music_file
+            with tempfile.TemporaryDirectory() as temp_folder:
+
+                work = Path(temp_folder)
+
+                status.info("1/5 — Preparing your photos...")
+
+                photo_paths = []
+
+                for index, uploaded in enumerate(photos):
+                    path = work / f"photo_{index:02d}.jpg"
+                    prepare_photo(uploaded, path)
+                    photo_paths.append(path)
+
+                progress.progress(10)
+
+                status.info("2/5 — Generating narration voice...")
+
+                narration_path = work / "narration.mp3"
+
+                asyncio.run(
+                    create_voice(
+                        narration.strip(),
+                        narration_path,
+                        voice
+                    )
                 )
 
-            st.session_state["generated_video"] = video_bytes
+                progress.progress(30)
 
-            st.session_state["generated_name"] = (
-                "AI_Creator_Studio_"
-                + datetime.now().strftime("%Y%m%d_%H%M%S")
-                + ".mp4"
-            )
+                words = len(narration.split())
+                estimated = max(5.0, words / 2.4)
 
-            st.success("Your video has been created!")
-
-        except Exception as error:
-            st.error("Video generation failed.")
-            st.code(str(error))
-
-
-# Output
-if st.session_state.get("generated_video"):
-
-    st.divider()
-    st.subheader("🎉 Your Finished Video")
-
-    video_bytes = st.session_state["generated_video"]
-
-    st.video(video_bytes)
-
-    st.download_button(
-        "⬇️ DOWNLOAD YOUR VIDEO",
-        data=video_bytes,
-        file_name=st.session_state.get(
-            "generated_name",
-            "ai_creator_studio.mp4"
-        ),
-        mime="video/mp4",
-        use_container_width=True
-    )
-
-
-st.divider()
-
-st.caption(
-    "AI Creator Studio | Real footage video editor | "
-    "Development version"
-    )
-
-# ===== AUTOMATIC TOPIC-TO-VIDEO MODULE =====
-
-import requests as auto_requests
-import asyncio as auto_asyncio
-import tempfile as auto_tempfile
-import subprocess as auto_subprocess
-import textwrap as auto_textwrap
-import re as auto_re
-import html as auto_html
-from pathlib import Path as AutoPath
-from urllib.parse import quote as auto_quote
-from PIL import Image as AutoImage, ImageDraw as AutoDraw, ImageFont as AutoFont
-import edge_tts as auto_edge_tts
-import imageio_ffmpeg as auto_ffmpeg
-
-
-def auto_research(topic):
-    url = "https://en.wikipedia.org/w/api.php"
-    headers = {
-        "User-Agent": "AICreatorStudio/1.0 (educational project)"
-    }
-
-    params = {
-        "action": "query",
-        "list": "search",
-        "srsearch": topic,
-        "srlimit": 10,
-        "format": "json"
-    }
-
-    response = auto_requests.get(
-        url, params=params, headers=headers, timeout=30
-    )
-    response.raise_for_status()
-
-    results = response.json().get("query", {}).get("search", [])
-
-    stopwords = {
-        "about", "amazing", "facts", "interesting", "the",
-        "and", "of", "for", "with", "history"
-    }
-    keywords = {
-        word.lower() for word in auto_re.findall(r"[a-zA-Z]+", topic)
-        if word.lower() not in stopwords
-    }
-
-    if not keywords:
-        keywords = set(topic.lower().split())
-
-    matching = []
-    for item in results:
-        title_words = set(
-            word.lower()
-            for word in auto_re.findall(r"[a-zA-Z]+", item["title"])
-        )
-        score = len(keywords & title_words)
-        if score:
-            matching.append((score, item["pageid"]))
-
-    if not matching:
-        raise ValueError("No sufficiently relevant article found.")
-
-    page_id = max(matching)[1]
-
-    extract_params = {
-        "action": "query",
-        "prop": "extracts",
-        "explaintext": 1,
-        "exintro": 1,
-        "pageids": page_id,
-        "format": "json"
-    }
-
-    response = auto_requests.get(
-        url, params=extract_params,
-        headers=headers, timeout=30
-    )
-    response.raise_for_status()
-
-    pages = response.json().get("query", {}).get("pages", {})
-    return pages.get(str(page_id), {}).get("extract", "")
-    
- 
-
-def auto_script(topic, research):
-    sentences = auto_re.split(r"(?<=[.!?])\s+", research)
-    sentences = [s.strip() for s in sentences if len(s.strip()) > 25]
-    if not sentences:
-        raise ValueError("No useful research found.")
-    return (
-        f"Discover interesting facts about {topic}. "
-        + " ".join(sentences[:5])
-        + " Follow for more interesting facts!"
-    )
-
-def auto_find_footage(topic):
-    url = "https://commons.wikimedia.org/w/api.php"
-    params = {
-        "action": "query",
-        "generator": "search",
-        "gsrsearch": f"filetype:video {topic}",
-        "gsrnamespace": 6,
-        "gsrlimit": 15,
-        "prop": "imageinfo",
-        "iiprop": "url|mime|extmetadata",
-        "format": "json"
-    }
-    r = auto_requests.get(
-        url, params=params,
-        headers={"User-Agent": "AI-Creator-Studio/1.0"},
-        timeout=30
-    )
-    r.raise_for_status()
-
-    pages = r.json().get("query", {}).get("pages", {})
-    for page in pages.values():
-        info = page.get("imageinfo", [{}])[0]
-        if not info.get("mime", "").startswith("video/"):
-            continue
-
-        meta = info.get("extmetadata", {})
-        license_name = meta.get("LicenseShortName", {}).get("value", "")
-        if not license_name:
-            continue
-
-        title = page.get("title", "Video")
-        return {
-            "url": info["url"],
-            "title": title,
-            "license": auto_html.unescape(
-                auto_re.sub("<.*?>", "", license_name)
-            ),
-            "creator": auto_html.unescape(
-                auto_re.sub(
-                    "<.*?>", "",
-                    meta.get("Artist", {}).get("value", "Unknown")
-                )
-            ),
-            "page": "https://commons.wikimedia.org/wiki/" +
-                    auto_quote(title.replace(" ", "_"))
-        }
-    return None
-
-async def auto_voice(script, output):
-    voice = auto_edge_tts.Communicate(
-        script, voice="en-US-AriaNeural"
-    )
-    await voice.save(output)
-
-def auto_caption(topic, script, output):
-    img = AutoImage.new("RGBA", (720, 1280), (0, 0, 0, 0))
-    draw = AutoDraw.Draw(img)
-
-    try:
-        title_font = AutoFont.truetype(
-            "DejaVuSans-Bold.ttf", 40
-        )
-        body_font = AutoFont.truetype(
-            "DejaVuSans-Bold.ttf", 26
-        )
-    except OSError:
-        title_font = AutoFont.load_default()
-        body_font = AutoFont.load_default()
-
-    draw.rounded_rectangle(
-        (30, 760, 690, 1220),
-        radius=25,
-        fill=(0, 0, 0, 190)
-    )
-
-    y = 800
-    for line in auto_textwrap.wrap(topic.upper(), 24):
-        draw.text((55, y), line, font=title_font, fill="yellow")
-        y += 55
-
-    y += 15
-    for line in auto_textwrap.wrap(script[:350], 38):
-        if y > 1170:
-            break
-        draw.text((55, y), line, font=body_font, fill="white")
-        y += 38
-
-    img.save(output)
-
-def auto_download(url, destination):
-    total = 0
-    with auto_requests.get(
-        url, stream=True, timeout=60
-    ) as r:
-        r.raise_for_status()
-        with open(destination, "wb") as f:
-            for chunk in r.iter_content(256 * 1024):
-                if not chunk:
-                    continue
-                total += len(chunk)
-                if total > 30 * 1024 * 1024:
-                    raise ValueError("Footage exceeds the 30 MB limit.")
-                f.write(chunk)
-
-def auto_render(clip, audio, caption, output):
-    ffmpeg = auto_ffmpeg.get_ffmpeg_exe()
-    command = [
-        ffmpeg, "-y",
-        "-stream_loop", "-1", "-i", clip,
-        "-loop", "1", "-i", caption,
-        "-i", audio,
-        "-filter_complex",
-        "[0:v]scale=720:1280:force_original_aspect_ratio=increase,"
-        "crop=720:1280,fps=24,setsar=1[bg];"
-        "[1:v]format=rgba[cap];"
-        "[bg][cap]overlay=0:0[v]",
-        "-map", "[v]", "-map", "2:a",
-        "-c:v", "libx264", "-preset", "ultrafast",
-        "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "128k",
-        "-shortest", "-movflags", "+faststart",
-        output
-    ]
-    result = auto_subprocess.run(
-        command, capture_output=True, text=True, timeout=240
-    )
-    if result.returncode:
-        raise RuntimeError(result.stderr[-1200:])
-
-st.divider()
-st.header("🚀 Automatic Topic-to-Video Creator")
-auto_topic = st.text_input(
-    "Enter a topic",
-    placeholder="Example: Amazing facts about space",
-    key="auto_video_topic"
-)
-
-if st.button("CREATE AUTOMATIC VIDEO", key="auto_create_video"):
-    if not auto_topic.strip():
-        st.warning("Enter a topic first.")
-    else:
-        try:
-            with st.spinner("Researching topic..."):
-                research = auto_research(auto_topic.strip())
-                if not research:
-                    raise ValueError("No research found.")
-                script = auto_script(auto_topic.strip(), research)
-
-            st.subheader("Generated narration")
-            st.write(script)
-
-            with st.spinner("Searching for related footage..."):
-                footage = auto_find_footage(auto_topic.strip())
-
-            if not footage:
-                raise ValueError(
-                    "No suitable licensed video footage was found."
+                audio_duration = get_audio_duration(
+                    narration_path,
+                    estimated
                 )
 
-            with auto_tempfile.TemporaryDirectory() as folder:
-                folder = AutoPath(folder)
+                scene_duration = audio_duration / len(photo_paths)
 
-                extension = AutoPath(
-                    auto_quote(footage["url"], safe=":/")
-                    .split("?")[0]
-                ).suffix or ".video"
+                captions = split_script(
+                    narration.strip(),
+                    len(photo_paths)
+                )
 
-                clip = str(folder / ("footage" + extension))
-                audio = str(folder / "narration.mp3")
-                caption = str(folder / "caption.png")
-                output = str(folder / "final_video.mp4")
+                status.info(
+                    "3/5 — Animating photos and creating captions..."
+                )
 
-                with st.spinner("Downloading footage..."):
-                    auto_download(footage["url"], clip)
+                scene_paths = []
+                durations = []
 
-                with st.spinner("Generating narration..."):
-                    auto_asyncio.run(auto_voice(script, audio))
+                for index, photo_path in enumerate(photo_paths):
 
-                auto_caption(auto_topic.strip(), script, caption)
+                    duration = scene_duration
 
-                with st.spinner("Rendering MP4..."):
-                    auto_render(clip, audio, caption, output)
+                    caption_path = work / f"caption_{index:02d}.png"
+                    scene_path = work / f"scene_{index:02d}.mp4"
 
-                st.success("Video rendering completed!")
-                video_bytes = AutoPath(output).read_bytes()
-                st.video(video_bytes)
+                    make_caption(
+                        title.strip(),
+                        captions[index],
+                        caption_path
+                    )
+
+                    render_photo_scene(
+                        photo_path,
+                        caption_path,
+                        duration,
+                        scene_path
+                    )
+
+                    scene_paths.append(scene_path)
+                    durations.append(duration)
+
+                    progress.progress(
+                        30 + int(45 * (index + 1) / len(photo_paths))
+                    )
+
+                status.info(
+                    "4/5 — Joining scenes with transitions..."
+                )
+
+                joined_path = work / "joined.mp4"
+
+                join_scenes(
+                    scene_paths,
+                    durations,
+                    joined_path
+                )
+
+                progress.progress(82)
+
+                music_path = None
+
+                if music is not None:
+                    music_path = (
+                        work / ("background_music" + Path(music.name).suffix)
+                    )
+                    music_path.write_bytes(music.getvalue())
+
+                status.info(
+                    "5/5 — Adding narration and exporting MP4..."
+                )
+
+                final_path = work / "AI_Creator_Studio_Video.mp4"
+
+                add_audio(
+                    joined_path,
+                    narration_path,
+                    music_path,
+                    final_path
+                )
+
+                video_data = final_path.read_bytes()
+
+                progress.progress(100)
+                status.success("Your video is ready!")
+
+                st.video(video_data)
 
                 st.download_button(
                     "⬇️ Download your MP4",
-                    video_bytes,
-                    file_name="ai_creator_video.mp4",
+                    data=video_data,
+                    file_name="AI_Creator_Studio_Video.mp4",
                     mime="video/mp4"
                 )
 
-                credits = (
-                    f"Footage: {footage['title']}\n"
-                    f"Creator: {footage['creator']}\n"
-                    f"Licence: {footage['license']}\n"
-                    f"Source: {footage['page']}\n"
-                )
-                st.write("Footage attribution:")
-                st.text(credits)
-
-                st.download_button(
-                    "Download footage credits",
-                    credits,
-                    file_name="video_credits.txt"
+                st.caption(
+                    "Photos are animated with a slow zoom effect. "
+                    "Scene transitions, voice narration and optional music "
+                    "are included."
                 )
 
         except Exception as error:
-            st.error(f"Video creation failed: {error}")
 
-# ===== END AUTOMATIC MODULE =====
+            status.error("Video creation failed.")
+            st.exception(error)
 
-            
+            st.info(
+                "Check the error details above. Free hosting has limited "
+                "memory and processing time, so large projects may fail."
+            )
+
+
+st.divider()
+
+st.caption(
+    "Use photos and music that you own or have permission to reuse. "
+    "Voice generation requires an internet connection and may be unavailable."
+)
