@@ -1,17 +1,16 @@
 
 import streamlit as st
 from PIL import Image, ImageDraw, ImageFont
-from pathlib import Path
-from datetime import datetime
 import subprocess
 import tempfile
 import os
 import textwrap
+from datetime import datetime
 
 APP_NAME = "AI CREATOR STUDIO"
 WIDTH = 720
 HEIGHT = 1280
-FPS = 10
+FPS = 24
 
 st.set_page_config(
     page_title=APP_NAME,
@@ -23,7 +22,7 @@ st.markdown("""
 <style>
 .stApp {
     background: #0b1020;
-    color: #ffffff;
+    color: white;
 }
 section[data-testid="stSidebar"] {
     background: #111a30;
@@ -67,310 +66,346 @@ def get_font(size):
 
 
 # -------------------------------
-# SCRIPT GENERATION
+# CAPTION IMAGE
 # -------------------------------
 
-def create_scenes(topic):
-    topic = topic.strip()
+def create_caption_image(text, output_path):
+    image = Image.new(
+        "RGBA",
+        (WIDTH, HEIGHT),
+        (0, 0, 0, 0)
+    )
 
-    return [
-        {
-            "heading": "STOP SCROLLING!",
-            "body": f"Today, we explore something interesting about {topic}.",
-            "color": (24, 44, 85)
-        },
-        {
-            "heading": "THE BIG IDEA",
-            "body": f"Let's understand the most important idea behind {topic}.",
-            "color": (55, 35, 95)
-        },
-        {
-            "heading": "DID YOU KNOW?",
-            "body": f"There is more to {topic} than you might initially think.",
-            "color": (15, 75, 90)
-        },
-        {
-            "heading": "WHY IT MATTERS",
-            "body": f"Learning about {topic} can give us a new perspective.",
-            "color": (75, 40, 65)
-        },
-        {
-            "heading": "REMEMBER THIS",
-            "body": f"Keep exploring, learning and discovering more about {topic}.",
-            "color": (35, 55, 85)
-        }
-    ]
+    draw = ImageDraw.Draw(image)
+    font = get_font(38)
 
+    lines = textwrap.wrap(text, width=27)
 
-# -------------------------------
-# TEXT WRAPPING
-# -------------------------------
+    if not lines:
+        lines = [""]
 
-def draw_wrapped(draw, text, font, max_width, y, fill):
-    words = text.split()
-    lines = []
-    current = ""
+    line_height = 52
+    box_height = len(lines) * line_height + 48
 
-    for word in words:
-        test = f"{current} {word}".strip()
+    top = HEIGHT - 260
+    bottom = top + box_height
 
-        if draw.textbbox((0, 0), test, font=font)[2] <= max_width:
-            current = test
-        else:
-            if current:
-                lines.append(current)
-            current = word
+    draw.rounded_rectangle(
+        (35, top, WIDTH - 35, bottom),
+        radius=22,
+        fill=(0, 0, 0, 175)
+    )
 
-    if current:
-        lines.append(current)
+    y = top + 24
 
     for line in lines:
         draw.text(
             (WIDTH // 2, y),
             line,
             font=font,
-            fill=fill,
-            anchor="mm"
+            fill=(255, 255, 255, 255),
+            anchor="mt",
+            stroke_width=2,
+            stroke_fill=(0, 0, 0, 255)
         )
-        y += 58
+        y += line_height
 
-    return y
-
-
-# -------------------------------
-# FRAME GENERATION
-# -------------------------------
-
-def create_frame(scene, scene_index, frame_index):
-    image = Image.new(
-        "RGB",
-        (WIDTH, HEIGHT),
-        scene["color"]
-    )
-
-    draw = ImageDraw.Draw(image)
-
-    # Decorative background shapes
-    shift = (frame_index * 3) % 150
-
-    draw.ellipse(
-        (WIDTH - 230 - shift, 90, WIDTH + 120 - shift, 440),
-        fill=(45, 65, 115)
-    )
-
-    draw.ellipse(
-        (-140 + shift, 850, 250 + shift, 1250),
-        fill=(35, 60, 105)
-    )
-
-    # Top label
-    small_font = get_font(27)
-    draw.text(
-        (WIDTH // 2, 95),
-        "AI CREATOR STUDIO",
-        font=small_font,
-        fill=(190, 210, 255),
-        anchor="mm"
-    )
-
-    # Main heading
-    heading_font = get_font(55)
-    draw_wrapped(
-        draw,
-        scene["heading"],
-        heading_font,
-        600,
-        410,
-        (255, 255, 255)
-    )
-
-    # Body
-    body_font = get_font(34)
-    draw_wrapped(
-        draw,
-        scene["body"],
-        body_font,
-        590,
-        610,
-        (225, 235, 255)
-    )
-
-    # Bottom scene indicator
-    draw.rounded_rectangle(
-        (70, 1110, 650, 1122),
-        radius=6,
-        fill=(90, 110, 155)
-    )
-
-    progress = (scene_index + 1) / 5
-
-    draw.rounded_rectangle(
-        (70, 1110, 70 + int(580 * progress), 1122),
-        radius=6,
-        fill=(255, 195, 75)
-    )
-
-    draw.text(
-        (WIDTH // 2, 1170),
-        f"SCENE {scene_index + 1} / 5",
-        font=small_font,
-        fill=(210, 220, 245),
-        anchor="mm"
-    )
-
-    return image
+    image.save(output_path)
 
 
 # -------------------------------
-# VIDEO RENDERING
+# VIDEO ENGINE
 # -------------------------------
 
-def render_video(topic, duration, audio_file):
+def run_ffmpeg(command):
+    result = subprocess.run(
+        command,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE
+    )
+
+    if result.returncode != 0:
+        message = result.stderr.decode(
+            "utf-8",
+            errors="replace"
+        )
+
+        raise RuntimeError(message[-2500:])
+
+
+# -------------------------------
+# GENERATE VIDEO
+# -------------------------------
+
+def render_video(
+    video_files,
+    script,
+    duration,
+    narration_file,
+    music_file
+):
     try:
         import imageio_ffmpeg
     except ImportError:
         raise RuntimeError(
-            "Video engine dependency missing. "
-            "We need to install imageio-ffmpeg."
+            "Missing imageio-ffmpeg dependency."
         )
 
     ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-    scenes = create_scenes(topic)
 
-    frames_per_scene = max(
-        1,
-        int((duration * FPS) / len(scenes))
-    )
+    with tempfile.TemporaryDirectory() as folder:
 
-    with tempfile.TemporaryDirectory() as temp_dir:
-        output_path = os.path.join(temp_dir, "creator_video.mp4")
+        normalized_clips = []
+        caption_images = []
 
-        audio_path = None
+        # Save and normalize real video footage
+        segment_duration = duration / len(video_files)
 
-        if audio_file is not None:
-            audio_path = os.path.join(temp_dir, audio_file.name)
+        for index, uploaded_file in enumerate(video_files):
 
-            with open(audio_path, "wb") as audio_output:
-                audio_output.write(audio_file.getvalue())
+            input_path = os.path.join(
+                folder,
+                f"input_{index}.mp4"
+            )
 
+            output_path = os.path.join(
+                folder,
+                f"clip_{index}.mp4"
+            )
+
+            with open(input_path, "wb") as file:
+                file.write(uploaded_file.getvalue())
+
+            command = [
+                ffmpeg,
+                "-y",
+                "-loglevel", "error",
+                "-stream_loop", "-1",
+                "-i", input_path,
+                "-t", str(segment_duration),
+                "-vf",
+                (
+                    f"scale={WIDTH}:{HEIGHT}:"
+                    "force_original_aspect_ratio=increase,"
+                    f"crop={WIDTH}:{HEIGHT},"
+                    f"fps={FPS},setsar=1"
+                ),
+                "-an",
+                "-c:v", "libx264",
+                "-preset", "ultrafast",
+                "-pix_fmt", "yuv420p",
+                output_path
+            ]
+
+            run_ffmpeg(command)
+            normalized_clips.append(output_path)
+
+        # Join all footage clips
+        concat_file = os.path.join(
+            folder,
+            "clips.txt"
+        )
+
+        with open(concat_file, "w") as file:
+            for clip in normalized_clips:
+                safe_path = clip.replace("'", "'\\''")
+                file.write(f"file '{safe_path}'\n")
+
+        joined_video = os.path.join(
+            folder,
+            "joined.mp4"
+        )
+
+        run_ffmpeg([
+            ffmpeg,
+            "-y",
+            "-loglevel", "error",
+            "-f", "concat",
+            "-safe", "0",
+            "-i", concat_file,
+            "-c", "copy",
+            joined_video
+        ])
+
+        # Prepare captions
+        caption_texts = [
+            line.strip()
+            for line in script.replace("\n", ".").split(".")
+            if line.strip()
+        ]
+
+        if not caption_texts:
+            caption_texts = ["Welcome to AI Creator Studio"]
+
+        caption_duration = duration / len(caption_texts)
+
+        # Add caption images as timed overlays
         command = [
             ffmpeg,
             "-y",
-            "-f", "rawvideo",
-            "-vcodec", "rawvideo",
-            "-pix_fmt", "rgb24",
-            "-s", f"{WIDTH}x{HEIGHT}",
-            "-r", str(FPS),
-            "-i", "pipe:0"
+            "-loglevel", "error",
+            "-i", joined_video
         ]
 
-        if audio_path:
-            command.extend(["-i", audio_path])
+        for index, caption in enumerate(caption_texts):
+            image_path = os.path.join(
+                folder,
+                f"caption_{index}.png"
+            )
 
-        command.extend([
-            "-map", "0:v:0"
-        ])
+            create_caption_image(
+                caption,
+                image_path
+            )
 
-        if audio_path:
-            command.extend(["-map", "1:a:0"])
+            caption_images.append(image_path)
 
-        command.extend([
-            "-c:v", "libx264",
-            "-preset", "ultrafast",
-            "-pix_fmt", "yuv420p",
-            "-r", str(FPS),
-            "-t", str(duration)
-        ])
-
-        if audio_path:
             command.extend([
-                "-c:a", "aac",
-                "-b:a", "128k"
+                "-loop", "1",
+                "-t", str(duration),
+                "-i", image_path
+            ])
+
+        # Audio inputs
+        narration_path = None
+        music_path = None
+
+        if narration_file is not None:
+            narration_path = os.path.join(
+                folder,
+                "narration_audio"
+            )
+
+            with open(narration_path, "wb") as file:
+                file.write(narration_file.getvalue())
+
+            command.extend(["-i", narration_path])
+
+        if music_file is not None:
+            music_path = os.path.join(
+                folder,
+                "background_music"
+            )
+
+            with open(music_path, "wb") as file:
+                file.write(music_file.getvalue())
+
+            command.extend(["-stream_loop", "-1", "-i", music_path])
+
+        # Build caption overlay filters
+        filters = []
+        previous = "[0:v]"
+
+        for index in range(len(caption_texts)):
+            start = index * caption_duration
+            end = (index + 1) * caption_duration
+
+            output_label = f"[v{index + 1}]"
+
+            filters.append(
+                f"{previous}[{index + 1}:v]"
+                f"overlay=0:0:"
+                f"enable='between(t,{start},{end})'"
+                f"{output_label}"
+            )
+
+            previous = output_label
+
+        audio_start = 1 + len(caption_texts)
+        audio_inputs = []
+
+        if narration_path:
+            audio_inputs.append(audio_start)
+            audio_start += 1
+
+        if music_path:
+            audio_inputs.append(audio_start)
+
+        if len(audio_inputs) == 2:
+            filters.append(
+                f"[{audio_inputs[0]}:a]"
+                f"volume=1.0[narration];"
+                f"[{audio_inputs[1]}:a]"
+                f"volume=0.18[music];"
+                "[narration][music]"
+                "amix=inputs=2:duration=longest:dropout_transition=2"
+                "[audio]"
+            )
+
+        elif len(audio_inputs) == 1:
+            filters.append(
+                f"[{audio_inputs[0]}:a]"
+                "apad[audio]"
+            )
+
+        final_video = os.path.join(
+            folder,
+            "final_video.mp4"
+        )
+
+        command.extend([
+            "-filter_complex",
+            ";".join(filters),
+            "-map", previous
+        ])
+
+        if audio_inputs:
+            command.extend([
+                "-map", "[audio]"
             ])
         else:
             command.append("-an")
 
         command.extend([
+            "-t", str(duration),
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-b:a", "128k",
             "-movflags", "+faststart",
-            output_path
+            final_video
         ])
 
-        process = subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE
-        )
+        progress = st.progress(0.8)
 
-        try:
-            total_frames = duration * FPS
-            progress = st.progress(0)
+        run_ffmpeg(command)
 
-            frame_number = 0
+        progress.progress(1.0)
 
-            for scene_index, scene in enumerate(scenes):
-                for local_frame in range(frames_per_scene):
-                    if frame_number >= total_frames:
-                        break
-
-                    frame = create_frame(
-                        scene,
-                        scene_index,
-                        local_frame
-                    )
-
-                    process.stdin.write(frame.tobytes())
-                    frame_number += 1
-
-                    if frame_number % FPS == 0:
-                        progress.progress(
-                            min(frame_number / total_frames, 1.0)
-                        )
-
-            process.stdin.close()
-            error_output = process.stderr.read()
-            return_code = process.wait()
-
-            if return_code != 0:
-                raise RuntimeError(
-                    error_output.decode(
-                        "utf-8",
-                        errors="replace"
-                    )[-3000:]
-                )
-
-            progress.progress(1.0)
-
-            with open(output_path, "rb") as video_file:
-                return video_file.read()
-
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait()
+        with open(final_video, "rb") as file:
+            return file.read()
 
 
 # -------------------------------
-# APPLICATION
+# SIDEBAR
 # -------------------------------
 
 with st.sidebar:
     st.markdown("## 🎬 AI CREATOR STUDIO")
     st.caption("Your video production workspace")
-    st.divider()
-    st.markdown("### Production")
-    st.write("Visual engine: Available")
-    st.write("MP4 export: Available")
-    st.write("Audio upload: Available")
-    st.write("AI voice: Not yet implemented")
 
+    st.divider()
+
+    st.markdown("### Production")
+    st.write("Real footage editing: Available")
+    st.write("Caption engine: Available")
+    st.write("MP4 export: Available")
+    st.write("Narration upload: Available")
+    st.write("AI voice generation: Coming next")
+    st.write("Automatic footage search: Coming next")
+
+
+# -------------------------------
+# MAIN PAGE
+# -------------------------------
 
 st.markdown("""
 <div class="hero">
     <h1>🎬 AI CREATOR STUDIO</h1>
     <p>
-    Turn your ideas into vertical short videos.
-    Create scenes, add audio and export your MP4.
+    Transform your video clips into social media videos.
+    Add captions, narration and background music.
     </p>
 </div>
 """, unsafe_allow_html=True)
@@ -378,17 +413,44 @@ st.markdown("""
 
 st.title("Create Your Video")
 
-topic = st.text_area(
-    "What should your video be about?",
-    placeholder="Example: 5 amazing facts about the universe",
-    max_chars=300
+
+# Topic and script
+topic = st.text_input(
+    "Video title",
+    placeholder="Example: 5 Amazing Facts About Space"
 )
 
+script = st.text_area(
+    "Video script for captions",
+    placeholder=(
+        "Paste your narration script here. "
+        "Separate sentences with full stops."
+    ),
+    height=180
+)
+
+
+# Real footage upload
+st.markdown("### 🎥 Real Video Footage")
+
+video_files = st.file_uploader(
+    "Upload your video clips",
+    type=["mp4", "mov", "m4v"],
+    accept_multiple_files=True
+)
+
+st.caption(
+    "Upload multiple video clips. "
+    "They will be combined into one vertical video."
+)
+
+
+# Video settings
 col1, col2 = st.columns(2)
 
 with col1:
     duration = st.selectbox(
-        "Video duration",
+        "Final video duration",
         [15, 30, 45],
         format_func=lambda value: f"{value} seconds"
     )
@@ -396,84 +458,92 @@ with col1:
 with col2:
     st.selectbox(
         "Video format",
-        ["9:16 Vertical (720p)"],
+        ["9:16 Vertical"],
         disabled=True
     )
 
+
+# Audio
 st.markdown("### 🔊 Audio")
 
-audio_file = st.file_uploader(
-    "Upload your narration or background audio (optional)",
+narration_file = st.file_uploader(
+    "Upload narration audio (optional)",
+    type=["mp3", "wav", "m4a", "aac", "ogg"]
+)
+
+music_file = st.file_uploader(
+    "Upload background music (optional)",
     type=["mp3", "wav", "m4a", "aac", "ogg"]
 )
 
 st.caption(
-    "Use audio that you own or are permitted to use. "
-    "Without uploaded audio, the video will be silent."
+    "Use audio you own or are permitted to use. "
+    "Narration can be added separately from background music."
 )
 
-st.markdown("### 🎨 Visual Style")
 
-visual_style = st.selectbox(
-    "Choose a visual theme",
-    [
-        "Cinematic",
-        "Documentary",
-        "Educational",
-        "Motivational",
-        "Mystery"
-    ]
-)
-
-st.caption(
-    "The first rendering engine currently uses a clean animated "
-    "scene design. Additional visual themes will be implemented later."
-)
-
+# Generate button
 if st.button(
     "🚀 GENERATE MY VIDEO",
     type="primary",
     use_container_width=True
 ):
+
     if not topic.strip():
-        st.error("Please enter a video topic.")
+        st.error("Please enter a video title.")
+
+    elif not script.strip():
+        st.error("Please enter your video script.")
+
+    elif not video_files:
+        st.error("Please upload at least one real video clip.")
+
     else:
         try:
             with st.spinner(
-                "Creating scenes and rendering your MP4..."
+                "Combining footage, captions and audio..."
             ):
                 video_bytes = render_video(
-                    topic.strip(),
+                    video_files,
+                    script,
                     duration,
-                    audio_file
+                    narration_file,
+                    music_file
                 )
 
             st.session_state["generated_video"] = video_bytes
+
             st.session_state["generated_name"] = (
                 "AI_Creator_Studio_"
                 + datetime.now().strftime("%Y%m%d_%H%M%S")
                 + ".mp4"
             )
 
-            st.success("Your MP4 video has been generated!")
+            st.success("Your video has been created!")
 
         except Exception as error:
             st.error("Video generation failed.")
             st.code(str(error))
 
 
+# Output
 if st.session_state.get("generated_video"):
+
     st.divider()
     st.subheader("🎉 Your Finished Video")
 
-    st.video(st.session_state["generated_video"])
+    video_bytes = st.session_state["generated_video"]
+
+    st.video(video_bytes)
 
     st.download_button(
-        "⬇️ DOWNLOAD MP4",
-        data=st.session_state["generated_video"],
-        file_name=st.session_state["generated_name"],
+        "⬇️ DOWNLOAD YOUR VIDEO",
+        data=video_bytes,
+        file_name=st.session_state.get(
+            "generated_name",
+            "ai_creator_studio.mp4"
+        ),
         mime="video/mp4",
-        type="primary",
         use_container_width=True
     )
 
@@ -481,6 +551,7 @@ if st.session_state.get("generated_video"):
 st.divider()
 
 st.caption(
-    "AI Creator Studio | Personal zero-cost project | "
-    "Actual production features are being developed in stages."
-)
+    "AI Creator Studio | Real footage video editor | "
+    "Development version"
+    )
+            
